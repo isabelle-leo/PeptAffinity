@@ -14,7 +14,6 @@ library(shinycssloaders)
 library(shinythemes)
 library(bslib)
 library(shinyBS)
-library(sysfonts)
 library(showtext)
 library(data.table)
 library(viridis)
@@ -31,13 +30,11 @@ library(colorspace)
 #  ____) | |____   | |  | |__| | |     
 # |_____/|______|  |_|   \____/|_|     
 paper_link <- "https://dx.doi.org/10.21203/rs.3.rs-6501601/v1"
-Sys.setenv(GA_API_SECRET = "12345", GA_MEASUREMENT_ID = "1234") #To fake the variables for testing
-readRenviron("/home/project-vol/.Renviron") #server environment 
+if (file.exists("/home/project-vol/.Renviron")) {
+  readRenviron("/home/project-vol/.Renviron")
+}
 
-font_add_google("Open Sans", "open-sans")  
-showtext_auto()  # Enable showtext globally
-
-theme_minimal(base_family = "open-sans")
+showtext_auto()
 
 plasma_data <- readRDS("data/plasma_data_FASTA_isoforms.RDS")
 plasma_dt <- as.data.table(plasma_data)
@@ -118,12 +115,12 @@ mako_colors <- mako(5)
 # For UI general theme settings (specific classes defined in the app UI)
 my_theme <- bs_theme(
   version = 5,
-  base_font = font_google("Open Sans"),
+  base_font = c("Open Sans", "sans-serif"),
   primary = "#FF876F",
   fg = '#221f63', 
   bg = "#fff",
   "font-size-base" = "0.9rem",
-  heading_font = font_google("Chakra Petch"),
+  heading_font = c("Chakra Petch", "sans-serif"),
   `enable-rounded` = TRUE,
   bootswatch = "flatly"
 )
@@ -910,7 +907,7 @@ get_residue_correlation_median <- function(fasta_seq, peptide_indices) {
   
   # Compute the median for each residue (if no values, return NA)
   median_corr <- sapply(correlation_list, function(x) {
-    if (length(x) > 0) median(x, na.rm = TRUE) else NA
+    if (length(x) > 0) median(x, na.rm = TRUE) else NA_real_
   })
   
   return(median_corr)
@@ -926,6 +923,19 @@ map_correlation_to_color <- function(corr_values, palette = sapply(seq(-1, 1, le
   bins <- cut(corr_values, breaks = breaks, include.lowest = TRUE)
   colors <- ifelse(is.na(bins), NA, palette_colors[as.numeric(bins)])
   return(colors)
+}
+
+# NGL uses the first matching residue selection for each atom of the ribbon.
+ribbon_color_scheme <- function(residue_colors) {
+  runs <- rle(residue_colors)
+  ends <- cumsum(runs$lengths)
+  starts <- ends - runs$lengths + 1L
+  ranges <- ifelse(starts == ends, as.character(starts), paste(starts, ends, sep = "-"))
+  by_color <- split(ranges, runs$values)  # Missing colors use the catch-all below.
+  rules <- lapply(names(by_color), function(color) {
+    c(color, paste(by_color[[color]], collapse = " or "))
+  })
+  c(rules, list(c("#E6E8EB", "*")))
 }
 
 alphafold_plot <- function(ioi, genesymb, uniprot_ids, 
@@ -979,64 +989,29 @@ alphafold_plot <- function(ioi, genesymb, uniprot_ids,
     get_peptide_and_correlation_numeric(fasta_seq, peptide_seq_list)
   }, error = function(e) { 0 })
   
-  # If no valid peptide mapping, return a default cartoon representation
-  if (!is.list(peptide_indices)) {
-    p <- NGLVieweR(ioi_alphafold[["content"]]) %>%
-      addRepresentation("cartoon", 
-                        param = list(name = "cartoon", backgroundColor = "white", 
-                                     colorScheme = "uniform", colorValue = "#808080")) %>%
-      stageParameters(backgroundColor = "white", colorValue = "#808080") %>%
-      setQuality("high") %>%
-      setFocus(0) %>%
-      setSpin(TRUE)
-    return(p)
+  residue_corr <- if (is.list(peptide_indices)) {
+    get_residue_correlation_median(fasta_seq, peptide_indices)
+  } else {
+    rep(NA_real_, nchar(fasta_seq))
   }
-  
-  # Compute median correlation per residue and map to colors
-  residue_corr <- get_residue_correlation_median(fasta_seq, peptide_indices)
   residue_colors <- map_correlation_to_color(residue_corr, palette = correlation_palette)
-  
-  # Start with a base representation of the structure using "tube" style
+
   p <- NGLVieweR(ioi_alphafold[["content"]]) %>%
-    addRepresentation("tube", 
-                      param = list(name = "tube", backgroundColor = "white", 
-                                   colorScheme = "uniform", colorValue = "#808080")) %>%
-    stageParameters(backgroundColor = "white", colorValue = "#808080", tooltip = FALSE) %>%
-    setQuality("low") %>%
+    addRepresentation("cartoon", param = list(
+      name = "Correlation ribbon", sele = "protein", color = ribbon_color_scheme(residue_colors),
+      radiusScale = 1.1, aspectRatio = 4, smoothSheet = TRUE, quality = "high"
+    )) %>%
+    addRepresentation("surface", param = list(
+      name = "Protein surface", sele = "protein", surfaceType = "sas", probeRadius = 1.4,
+      colorScheme = "uniform", colorValue = "#D9DDE2", opacity = 0.10,
+      opaqueBack = FALSE, disablePicking = TRUE, quality = "medium"
+    )) %>%
+    stageParameters(backgroundColor = "white", tooltip = FALSE) %>%
+    setQuality("high") %>%
     setFocus(0) %>%
-    setSpin(FALSE) #They will have to just click and spin it, otherwise it's too hard to read
-  
-  #make a spot for corr data
+    setSpin(!is.list(peptide_indices))
+
   p$x$corrData <- residue_corr
-  
-  # Instead of grouping residues, add a surface representation for each residue (disjoint)
-  seq_length <- nchar(fasta_seq)
-  errors        <- 0
-  valid_pos     <- which(!is.na(residue_colors))
-  expected_all  <- length(valid_pos)
-  for (pos in valid_pos) {
-    col_val <- residue_colors[pos]
-    if (!is.na(col_val)) {
-      # Selection string for a single residue position
-      sele_str <- as.character(pos)
-      p <- tryCatch({
-        p %>% addRepresentation("surface", 
-                                param = list(colorScheme = "uniform",
-                                             colorValue = col_val,
-                                             sele = sele_str,
-                                             opacity = 0.25))
-      }, error = function(e) {
-        errors <<- errors + 1
-        p
-      })
-    }
-  }
-  
-  #Add a counter for the plot loading animation
-  p$x$surfaceCount <- expected_all - errors
-  
-  # Clean up temporary AlphaFold file and return the plot ( + bonus data for rendering)
-  #unlink(ioi_alphafold[["content"]])
   return(p)
 }
 
@@ -1050,7 +1025,7 @@ color_scale_plot <- function(correlation_palette, n_bins = 100) {
                          limits = c(-1, 1)) +
     scale_x_continuous(breaks = seq(-1, 1, by = 0.5), expand = c(0, 0)) +
     scale_y_continuous(breaks = NULL, expand = c(0, 0)) +
-    theme_minimal(base_family = "Open Sans") +
+    theme_minimal(base_family = "sans") +
     theme(
       text = element_text(color = "#4F0433", size = 16),
       axis.text = element_text(color = "#4F0433", size = 16),
@@ -1127,8 +1102,9 @@ ga_send <- function(client_id, name, params = list(), time = FALSE) {
   measurement_id <- Sys.getenv("GA_MEASUREMENT_ID")
   api_secret      <- Sys.getenv("GA_API_SECRET")
   
-  if (measurement_id == "" || api_secret == "")
-    stop("GA_MEASUREMENT_ID or GA_API_SECRET missing in .Renviron", call. = FALSE)
+  if (!nzchar(measurement_id) || !nzchar(api_secret)) {
+    return(invisible(NULL))
+  }
   
   endpoint <- sprintf(
     "https://www.google-analytics.com/mp/collect?measurement_id=%s&api_secret=%s",
@@ -1145,14 +1121,19 @@ ga_send <- function(client_id, name, params = list(), time = FALSE) {
     auto_unbox = TRUE
   )
   
-  # one-shot HTTPS POST (HTTP 204 on success)
-  curl::curl_fetch_memory(
-    url         = endpoint,
-    handle      = curl::new_handle(
-      customrequest = "POST",
-      httpheader    = c("Content-Type" = "application/json"),
-      postfields    = body
-    )
+  # A failed analytics request must not disconnect the Shiny session.
+  tryCatch(
+    curl::curl_fetch_memory(
+      url = endpoint,
+      handle = curl::new_handle(
+        customrequest = "POST",
+        httpheader = c("Content-Type" = "application/json"),
+        postfields = body,
+        connecttimeout = 2,
+        timeout = 3
+      )
+    ),
+    curl_error = function(e) NULL
   )
   
   invisible(NULL)
@@ -1219,7 +1200,7 @@ ui <- fluidPage(
     )
   ),
   tags$head(
-    tags$link(rel = "stylesheet", href = "https://fonts.googleapis.com/css2?family=Chakra+Petch:ital,wght@0,300;0,400;0,500;0,600;0,700;1,300;1,400;1,500;1,600;1,700&display=swap"),
+    tags$link(rel = "stylesheet", href = "https://fonts.googleapis.com/css2?family=Chakra+Petch:ital,wght@0,300;0,400;0,500;0,600;0,700;1,300;1,400;1,500;1,600;1,700&family=Open+Sans:ital,wght@0,300..800;1,300..800&display=swap"),
     tags$link(rel = "icon", type = "image/png", href = "icon.png"),
     tags$script(HTML("
       $(function(){ $('[data-toggle=\"tooltip\"]').tooltip(); });
@@ -2058,7 +2039,7 @@ column(12, class = "col-lg-9 col-md-8",
 
                                span("Alphafold Structural Data", class = "plot-title"),
                                icon("info-circle", class = "info-icon", id = "alphafold_info",
-                                    title = "This plot shows median correlation to a paired Olink assay for peptides quantified by MS, visualized across the protein structure for the selected UniProt ID. The 3D model was created using AlphaFold (obtained from https://alphafold.ebi.ac.uk/ which has a CC BY 4.0 license). Colored 3D structures represent detected peptides from the MS data, while a grey chain backbone represents the entire protein. The results do not imply separate structural entities, they simply represent median correlations between MS peptides and corresponding Olink assays, and the mapping of these values on the structure. The data shown in this plot can be adjusted using the dropdown filters for peptides.",
+                                    title = "Ribbon colors show the median MS peptide–Olink correlation at each residue of the selected protein. Light gray marks residues without a mapped correlation. The faint gray surface outlines the whole protein. Hover over the ribbon to see the residue and its correlation when available. Peptide filters update the mapped values. The AlphaFold model is from https://alphafold.ebi.ac.uk/ (CC BY 4.0).",
                                     `data-toggle` = "tooltip")
                         )
                       ),
@@ -2581,6 +2562,13 @@ server <- function(input, output, session) {
     console.error('No NGL Stage found');
     return;
   }
+
+  // NGLVieweR replaces the selection list with a registered color scheme ID.
+  // Release that scheme when this model is removed after a filter or isoform change.
+  const ribbon = x.structures[0].addRepresentation.values[0];
+  stage.signals.componentRemoved.addOnce(function () {
+    if (typeof ribbon.color === 'string') NGL.ColormakerRegistry.removeScheme(ribbon.color);
+  });
 
   // Mobile check
   $(document).ready(function() {
