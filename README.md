@@ -12,9 +12,17 @@ The app can be accessed at: https://peptaffinity.serve.scilifelab.se/
 
 **Using the app code**
 
-The app is hosted by scilifelab serve. All datasets used in the app are available in the repository data folder. If you want to run/adapt the app yourself, you can clone the repository from the latest stable tag version, set up dependencies in the renv.lock file, and deploy a docker using the dockerfile. You should supply your own docker and google analytics credentials. A data preprocessing script is also provided in the preprocessing/ folder, this can be used e.g. to update protein annotations with a new database version. Proteome databases used in the app were last obtained: April 16, 2025. The structural models used in the app were updated: October 20, 2025.
+The app is hosted by scilifelab serve. All datasets used in the app are available in the repository data folder. If you want to run/adapt the app yourself, you can clone the repository from the latest stable tag version, set up dependencies in the renv.lock file, and deploy a docker using the dockerfile. You should supply your own docker and google analytics credentials. A data preprocessing script is also provided in the preprocessing/ folder, this can be used e.g. to update protein annotations with a new database version. Proteome databases used in the app were last obtained: April 16, 2025. The structural models used in the app were last updated: December 1, 2026.
 
 The app is organized by: setup section, functions section, app section. Constants and style preferences are defined in the first section, all major and plotting functions are defined in the second section, and the ui and server of the shiny app are established in the third.
+
+### Running with local structure files
+
+Run `shiny::runApp("PeptAffinity")` from the repository root using the project's R environment. Put each completed structure in `pdb/` at the repository root, for example `pdb/AF-P02766-F1-model_v6.pdb`. Keep the exact isoform accession, including any suffix. The Structure tab reads only the selected isoform and verifies its sequence and residue numbering before mapping the MS–Olink correlations. The Sequence and All proteins tabs also work for isoforms awaiting a structure.
+
+On SciLifeLab Serve, the structure directory is mounted at `/home/project-vol/pdb`. On another host, set the variable `PEPTAFFINITY_PDB_DIR` to an absolute directory readable by the Shiny process, or put `pdb/` beside `app.R`. The same app and Dockerfile serve all three layouts. The model files can be installed on the volume independently of the image.
+
+If you do not supply local structure files, the structural features in the app can still be run, by querying https://www.alphafold.ebi.ac.uk/
 
 **User guide**
 

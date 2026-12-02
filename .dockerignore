@@ -1,0 +1,5 @@
+.git/
+.peptaffinity-visual-qa/
+pdb/
+PeptAffinity/pdb/
+renv/library/

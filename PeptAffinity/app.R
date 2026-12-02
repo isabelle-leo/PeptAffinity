@@ -29,7 +29,7 @@ library(colorspace)
 #  \___ \|  __|    | |  | |  | |  ___/ 
 #  ____) | |____   | |  | |__| | |     
 # |_____/|______|  |_|   \____/|_|     
-paper_link <- "https://dx.doi.org/10.21203/rs.3.rs-6501601/v1"
+paper_link <- "https://doi.org/10.1038/s42004-025-01753-2"
 if (file.exists("/home/project-vol/.Renviron")) {
   readRenviron("/home/project-vol/.Renviron")
 }
@@ -157,66 +157,64 @@ get_color_vector <- function (colors,
   return(col_suppl)
 }
 
-get_alphafold_file <- function(ioi, use_local_backup = TRUE){ #NOTE if you are adjusting the app code, you need to create your own local pdb files or use the option to fetch from the database API, the files are not included in the app due to size concerns!
-  # Build the AlphaFold URL directly using the isoform
-  local_pdb_dir <- "/home/project-vol/pdb"
-  alphafold_path <- paste0(tempfile(), ".pdb")
-  local_filename <- paste0("AF-", ioi, "-F1-model_v6.pdb")
-  local_path <- file.path(local_pdb_dir, local_filename)
-  url <- paste0("https://alphafold.ebi.ac.uk/files/AF-", ioi, "-F1-model_v6.pdb")
-  
-  alphafold_file <- curl_fetch_disk(url = url,
-                                    handle = new_handle(),
-                                    path = alphafold_path)
-  
-  if (alphafold_file[["status_code"]] == 200) {
-    return(alphafold_file)
-  }
-  
-  if (use_local_backup && file.exists(local_path)) {
-    # Copy local file to temp location to match expected behavior
-    temp_path <- paste0(tempfile(), ".pdb")
-    file.copy(local_path, temp_path)
-    
-    # Return structure matching curl_fetch_disk format
-    return(list(
-      url = paste0("local://", local_path),
-      status_code = 200,
-      content = temp_path,
-      type = "application/octet-stream",
-      headers = list()
-    ))
-  }
-  
-  #if the other calls don't work
-  stop("No AlphaFold structure was found for the provided isoform.")
+alphafold_pdb_filename <- function(isoform) paste0("AF-", isoform, "-F1-model_v6.pdb")
+
+# Shiny runs with app.R's directory as its working directory.
+default_pdb_dir <- if (dir.exists("/home/project-vol/pdb")) {
+  "/home/project-vol/pdb"
+} else if (dir.exists("pdb")) {
+  "pdb"
+} else {
+  "../pdb"
 }
 
-#Dead function but might be useful for fetching 
-get_FASTA_fromalphafold <- function(alphafold_file){
-  # Extract the uniprot isoform id from the AlphaFold file URL
-  uniprot_ioi <- gsub("https://alphafold.ebi.ac.uk/files/AF-", "", alphafold_file[["url"]])
-  uniprot_ioi <- gsub("-F1-model_v6.pdb", "", uniprot_ioi)
-  
-  # Define temporary path and fetch the FASTA file from UniProt
-  FASTA_path <- paste0(tempfile(), ".fasta")
-  url <- paste0("https://rest.uniprot.org/uniprotkb/", uniprot_ioi, ".fasta")
-  FASTA_file <- curl_fetch_disk(url = url,
-                                handle = new_handle(),
-                                path = FASTA_path)
-  
-  if (FASTA_file[["status_code"]] != 200) {
-    stop("Failed to fetch FASTA file from UniProt.")
+get_alphafold_file <- function(isoform, pdb_dir = Sys.getenv("PEPTAFFINITY_PDB_DIR", default_pdb_dir)) {
+  stopifnot(length(isoform) == 1L, grepl("^[A-Z0-9]+(-[0-9]+)?$", isoform))
+  pdb <- file.path(pdb_dir, alphafold_pdb_filename(isoform))
+  cif <- file.path(pdb_dir, "af3", paste0(isoform, ".cif"))
+  if (!file_test("-f", cif)) return(pdb)
+  if (!file_test("-f", pdb)) return(cif)
+  header <- tryCatch(readLines(pdb, n = 1L, warn = FALSE), error = function(e) character())
+  if (identical(header, paste("REMARK 900 PEPTAFFINITY ALPHAFOLD 3 MODEL", isoform))) {
+    c(pdb, cif)
+  } else {
+    c(cif, pdb)
   }
-  
-  # Read the FASTA sequence
-  AASeq <- readFASTA(file = FASTA_path)
-  fasta_seq <- toString(AASeq[[1]])
-  
-  # Clean up temporary file
-  unlink(FASTA_path)
-  
-  return(fasta_seq)
+}
+
+# Called only after the browser has exhausted the exact-accession local files.
+# Both EBI requests originate on the server, with no incoming client headers.
+alphafold_db_response <- function(accession) {
+  missing <- function() shiny::httpResponse(404L, "text/plain", "No matching AlphaFold DB model")
+  fetch <- function(url) {
+    httr2::request(url) |>
+      httr2::req_user_agent("PeptAffinity (AlphaFold DB lookup)") |>
+      httr2::req_timeout(15) |>
+      httr2::req_error(is_error = function(resp) FALSE) |>
+      httr2::req_perform_promise()
+  }
+  coordinates <- function(urls) {
+    if (!length(urls)) return(missing())
+    promises::then(fetch(urls[[1]]), function(resp) {
+      if (httr2::resp_status(resp) == 404L) return(coordinates(urls[-1]))
+      httr2::resp_check_status(resp)
+      mime <- if (names(urls)[1] == "pdb") "chemical/x-pdb" else "chemical/x-mmcif"
+      shiny::httpResponse(200L, mime, httr2::resp_body_raw(resp))
+    })
+  }
+  lookup <- promises::then(fetch(paste0("https://alphafold.ebi.ac.uk/api/prediction/", accession)), function(resp) {
+    if (httr2::resp_status(resp) == 404L) return(missing())
+    httr2::resp_check_status(resp)
+    for (entry in httr2::resp_body_json(resp, simplifyVector = FALSE)) {
+      if (!identical(entry$uniprotAccession, accession) || isTRUE(entry$isComplex) ||
+          !isTRUE(entry$sequenceStart == 1L) || !isTRUE(entry$sequenceEnd == nchar(entry$sequence))) next
+      urls <- c(pdb = entry$pdbUrl, cif = entry$cifUrl)
+      urls <- urls[grepl("^https://(www[.])?alphafold[.]ebi[.]ac[.]uk/files/", urls)]
+      if (length(urls)) return(coordinates(urls))
+    }
+    missing()
+  })
+  promises::catch(lookup, function(e) shiny::httpResponse(503L, "text/plain", "AlphaFold DB unavailable"))
 }
 
 
@@ -926,7 +924,7 @@ map_correlation_to_color <- function(corr_values, palette = sapply(seq(-1, 1, le
 }
 
 # NGL uses the first matching residue selection for each atom of the ribbon.
-ribbon_color_scheme <- function(residue_colors) {
+residue_color_scheme <- function(residue_colors, unmapped) {
   runs <- rle(residue_colors)
   ends <- cumsum(runs$lengths)
   starts <- ends - runs$lengths + 1L
@@ -935,12 +933,10 @@ ribbon_color_scheme <- function(residue_colors) {
   rules <- lapply(names(by_color), function(color) {
     c(color, paste(by_color[[color]], collapse = " or "))
   })
-  c(rules, list(c("#E6E8EB", "*")))
+  c(rules, list(c(unmapped, "*")))
 }
 
-alphafold_plot <- function(ioi, genesymb, uniprot_ids, 
-                           working_dt,
-                           fasta_file = NULL, 
+alphafold_plot <- function(ioi, genesymb, working_dt, model_files, database_url = NULL,
                            correlation_palette = sapply(seq(-1, 1, length.out = 100), correlation_palette_function)) {
   
   #Add stop condition for peptide filter failure
@@ -971,19 +967,6 @@ alphafold_plot <- function(ioi, genesymb, uniprot_ids,
   )
   peptide_seq_list <- peptide_seq_list[!duplicated(peptide_seq_list$peptides), ]
   
-  # Get the AlphaFold structure file using the isoform directly
-  ioi_alphafold <- tryCatch({
-    get_alphafold_file(ioi)
-  }, error = function(e) { 0 })
-  
-  if (!is.list(ioi_alphafold) || is.null(ioi_alphafold[["status_code"]])) {
-    stop("No valid AlphaFold structure file returned for this ID of interest.")
-  }
-  
-  if (ioi_alphafold[["status_code"]] == 404) {
-    stop("No AlphaFold structure was found for this ID of interest.")
-  }
-  
   # Process peptides to get indices and correlation values
   peptide_indices <- tryCatch({
     get_peptide_and_correlation_numeric(fasta_seq, peptide_seq_list)
@@ -996,22 +979,27 @@ alphafold_plot <- function(ioi, genesymb, uniprot_ids,
   }
   residue_colors <- map_correlation_to_color(residue_corr, palette = correlation_palette)
 
-  p <- NGLVieweR(ioi_alphafold[["content"]]) %>%
+  p <- NGLVieweR(model_files[[1]]$url, format = model_files[[1]]$format) %>%
     addRepresentation("cartoon", param = list(
-      name = "Correlation ribbon", sele = "protein", color = ribbon_color_scheme(residue_colors),
+      name = "Correlation ribbon", sele = "protein", color = residue_color_scheme(residue_colors, "#E6E8EB"),
       radiusScale = 1.1, aspectRatio = 4, smoothSheet = TRUE, quality = "high"
     )) %>%
     addRepresentation("surface", param = list(
       name = "Protein surface", sele = "protein", surfaceType = "sas", probeRadius = 1.4,
-      colorScheme = "uniform", colorValue = "#D9DDE2", opacity = 0.10,
+      color = residue_color_scheme(residue_colors, "#D9DDE2"), opacity = 0.10,
       opaqueBack = FALSE, disablePicking = TRUE, quality = "medium"
     )) %>%
     stageParameters(backgroundColor = "white", tooltip = FALSE) %>%
+    zoomMove(center = "protein", zoom = "protein", z_offSet = -12) %>%
     setQuality("high") %>%
     setFocus(0) %>%
     setSpin(!is.list(peptide_indices))
 
   p$x$corrData <- residue_corr
+  p$x$modelFiles <- model_files
+  p$x$databaseUrl <- database_url
+  p$x$sequence <- fasta_seq
+  p$x$snapshot <- list(gene = genesymb, isoform = ioi, palette = unname(correlation_palette))
   return(p)
 }
 
@@ -1200,8 +1188,14 @@ ui <- fluidPage(
     )
   ),
   tags$head(
-    tags$link(rel = "stylesheet", href = "https://fonts.googleapis.com/css2?family=Chakra+Petch:ital,wght@0,300;0,400;0,500;0,600;0,700;1,300;1,400;1,500;1,600;1,700&family=Open+Sans:ital,wght@0,300..800;1,300..800&display=swap"),
+    tags$link(rel = "stylesheet", href = "fonts/fonts.css"),
     tags$link(rel = "icon", type = "image/png", href = "icon.png"),
+    tags$script(src = "structure-view.js", defer = NA),
+    tags$style(HTML("#structure-card.model-unavailable .shiny-spinner-output-container,
+                     #structure-card.model-unavailable #ngl-container,
+                     #structure-card.model-unavailable #color_scale {
+                       visibility: hidden; max-height: 1px; overflow: hidden;
+                     }")),
     tags$script(HTML("
       $(function(){ $('[data-toggle=\"tooltip\"]').tooltip(); });
       // emit a Shiny input every time an info icon is clicked
@@ -2026,7 +2020,7 @@ column(12, class = "col-lg-9 col-md-8",
              ),
             
              tabPanel("Structure",
-                      div(class = "content-card",
+                      div(id = "structure-card", class = "content-card",
                         fluidRow(
                         column(12,
                                tags$div(
@@ -2037,9 +2031,9 @@ column(12, class = "col-lg-9 col-md-8",
                                  "3D visualization works best on larger screens."
                                ),
 
-                               span("Alphafold Structural Data", class = "plot-title"),
+                               span("AlphaFold Structural Data", class = "plot-title"),
                                icon("info-circle", class = "info-icon", id = "alphafold_info",
-                                    title = "Ribbon colors show the median MS peptide–Olink correlation at each residue of the selected protein. Light gray marks residues without a mapped correlation. The faint gray surface outlines the whole protein. Hover over the ribbon to see the residue and its correlation when available. Peptide filters update the mapped values. The AlphaFold model is from https://alphafold.ebi.ac.uk/ (CC BY 4.0).",
+                                    title = "The ribbon and faint surface show the median MS peptide–Olink correlation at each mapped residue. Unmapped regions are light gray. Hover over the ribbon for residue values. Peptide filters update both layers. The app checks local structures first, then AlphaFold DB.",
                                     `data-toggle` = "tooltip")
                         )
                       ),
@@ -2059,6 +2053,12 @@ column(12, class = "col-lg-9 col-md-8",
                                  value    = FALSE,       # initial state
                                  inline = TRUE
                                ),
+                               tags$button(
+                                 id = "structure_snapshot", type = "button", disabled = NA,
+                                 class = "btn btn-default btn-sm mb-2",
+                                 icon("camera"), "Download PNG"
+                               ),
+                               div(id = "structure-model-status", role = "status", `aria-live` = "polite"),
                                withSpinner(
                                  div(
                                    id = "ngl-container",
@@ -2184,6 +2184,10 @@ server <- function(input, output, session) {
               send_value = TRUE,
               event_name = "went_to_paper",
               param_name = "location")   # header / footer
+
+  # GA4 requires a client_id. A single app-wide value makes this a server count.
+  track_input("alphafold_png_saved", input, cid = "1.1", send_value = FALSE,
+              event_name = "download_alphafold_plot")
   
   # Data processing
   gene_stats <- correlation_long_filt %>%
@@ -2499,19 +2503,39 @@ server <- function(input, output, session) {
   
   
   
-  # Check for the plot being possible using a reactive
+  # Register only exact-accession files. Even an absent PDB has a local URL so
+  # the viewer can report a missing file without disturbing the other tabs.
+  structure_files <- reactive({
+    id <- req(input$selected_isoforms)
+    paths <- get_alphafold_file(id)
+    local <- lapply(paths, function(path) {
+      format <- tools::file_ext(path)
+      mime <- if (format == "cif") "chemical/x-mmcif" else "chemical/x-pdb"
+      url <- session$registerDataObj(basename(path), path, function(path, request) {
+        if (!file_test("-f", path)) return(shiny::httpResponse(404L, "text/plain", "Model unavailable"))
+        shiny::httpResponse(200L, mime, readBin(path, "raw", n = file.size(path)))
+      })
+      list(url = as.character(url), format = format)
+    })
+    database <- session$registerDataObj(paste0("alphafolddb-", id), id,
+      function(id, request) alphafold_db_response(id))
+    list(local = local, database = as.character(database))
+  })
+
   ngl_plot_obj <- reactive({
     req(input$selected_result)
     req(input$selected_isoforms)
-    req(nrow(working_plasma_dt_debounced()) > 0)
+    dt <- working_plasma_dt_debounced()
+    req(nrow(dt) > 0, all(dt$UniProt.MS == input$selected_isoforms),
+        all(dt$Gene.Name == input$selected_result), cancelOutput = TRUE)
     
     result <- try(
       alphafold_plot(
         ioi = input$selected_isoforms, 
         genesymb = input$selected_result, 
-        uniprot_ids = working_plasma_dt_debounced(),
-        working_dt = working_plasma_dt_debounced(),
-        fasta_file = NULL, 
+        working_dt = dt,
+        model_files = structure_files()$local,
+        database_url = structure_files()$database,
         correlation_palette = correlation_palette
       ),
       silent = FALSE
@@ -2562,13 +2586,9 @@ server <- function(input, output, session) {
     console.error('No NGL Stage found');
     return;
   }
-
   // NGLVieweR replaces the selection list with a registered color scheme ID.
-  // Release that scheme when this model is removed after a filter or isoform change.
   const ribbon = x.structures[0].addRepresentation.values[0];
-  stage.signals.componentRemoved.addOnce(function () {
-    if (typeof ribbon.color === 'string') NGL.ColormakerRegistry.removeScheme(ribbon.color);
-  });
+  PeptAffinityStructure.bind(stage, x.snapshot, ribbon);
 
   // Mobile check
   $(document).ready(function() {
@@ -2657,8 +2677,8 @@ el.loadingInterval = setInterval(function() {
     return;
   }
   
-  // Wait for tasks to be 0 for TWO consecutive checks
-  if (stage.tasks.count === 0) {
+  // Old surface jobs can outlive a protein switch. Check the two visible layers.
+  if (PeptAffinityStructure.layersReady(stage)) {
     if (typeof el.tasksZeroCount === 'undefined') {
       el.tasksZeroCount = 1;
     } else {
@@ -2703,7 +2723,9 @@ el.loadingInterval = setInterval(function() {
   let tip = stage.viewer.container.myTooltip;
   let corrData = x.corrData || [];
 
-  stage.signals.hovered.add(function (pickingProxy) {
+  tip.style.display = 'none';
+  if (el.showResidueTooltip) stage.signals.hovered.remove(el.showResidueTooltip);
+  el.showResidueTooltip = function (pickingProxy) {
     if (!pickingProxy || !pickingProxy.atom) {
       tip.style.display = 'none';
       return;
@@ -2716,7 +2738,7 @@ el.loadingInterval = setInterval(function() {
     if (typeof corrVal === 'number' && isFinite(corrVal)) {
       label += ', Median correlation: ' + corrVal.toFixed(3);
     }
-    tip.innerHTML = label;
+    tip.textContent = label;
     tip.style.display = 'block';
     const container = stage.viewer.container;
     if (getComputedStyle(container).position === 'static') {
@@ -2725,7 +2747,8 @@ el.loadingInterval = setInterval(function() {
     const y = container.clientHeight - cp.y;
     tip.style.left = (cp.x + 8) + 'px';
     tip.style.top = (y + 8) + 'px';
-  });
+  };
+  stage.signals.hovered.add(el.showResidueTooltip);
 }"
     )
   })
