@@ -24,6 +24,13 @@ On SciLifeLab Serve, the structure directory is mounted at `/home/project-vol/pd
 
 If you do not supply local structure files, the structural features in the app can still be run, by querying https://www.alphafold.ebi.ac.uk/
 
+The Human Protein Atlas uses AlphaFold3 to predict the structure of the selected protein in complex with its interaction partner. Select **Predicted complex (HPA)** and choose an **Interaction partner** when several are available. The app matches the model's Ensembl protein version to the isoform FASTA already in PeptAffinity and fetches the selected complex on demand. Ribbon colors show the selected isoform's median MS–Olink correlations. [Human Protein Atlas interactions](https://www.proteinatlas.org/humanproteome/interaction)
+
+**Experimental PDB** lists chains that PDBe assigns to the selected isoform first, followed by structures that share a region with it. Within each group, entries are ranked by observed residue coverage, resolution and release date. The highest-ranked entry opens automatically. Only matching residues can show the selected isoform’s MS–Olink correlations. For a related chain, its PDB link includes the mapped residue count in the tooltip. [PDBe sequence mappings](https://www.ebi.ac.uk/pdbe/docs/sifts/) · [RCSB structure metadata](https://data.rcsb.org/)
+
+**Also present** filters the PDB list by other molecules in the same entry. Search by molecule name, gene symbol or identifier. Choose a type such as **Glycans** to browse its suggestions. You can switch types directly or choose **Show all** to see all available types again. Each PDB entry in the filtered list contains every molecule you select. Remove a selection or choose **Clear all** to broaden the PDB list.
+
+
 **User guide**
 
 Protein Filters panel:
@@ -36,7 +43,7 @@ Protein Filters panel:
 
 * Number of Isoforms (≥): Minimum number of protein isoforms detected
 
-* Click “Clear All” to reset filters to include all valid peptide correlations
+* Click “Clear all” to reset filters to include all valid peptide correlations
 * The filter panel updates values automatically
 * The tab retracts when you click again
 
@@ -52,17 +59,19 @@ Sequence tab:
 
 * Select Gene & Isoform: Choose a gene symbol and its UniProt isoform
 
-* Domain Source: Toggle between InterPro and Prosite annotations
+* The Sequence tab opens with **UniProt** and fetches annotations for the selected isoform on demand. **InterPro** and **Prosite** are also available. For an alternative isoform, the app checks UniProt’s documented sequence changes against the app FASTA before mapping shared features. [UniProt sequence annotations](https://www.uniprot.org/help/sequence_annotation)
+
+* Open **Features** to browse UniProt groups or search by name or residue range. Choose a group name to browse it, **+** to select its features, or **−** to remove that group’s features. The map shows your selections across groups, or the active group if the selection is empty. The double chevron closes the menu and keeps your selections. **Show all** browses every group.
 
 * Interactive Heatmap of the protein: Rows show peptides mapped along sequence; color scale indicates correlation between MS abundance and Olink NPX values
 
-* Tooltips: Hover on any tile to see residue position, correlation, and feature annotation
+* The gray crosshair marks the residue and row under the pointer. Peptide hover shows the annotation at that residue, peptide ID and sequence, inclusive peptide coverage, MS–Olink correlation and sample count. Overlapping measurements occupy separate rows.
 
 Structure tab:
 
 * Click "Spin" in order to rotate the structure 
 
-* Interactive AlphaFold structure of the protein: the color scale indicates median peptide correlation between MS abundance and Olink NPX values
+* The ribbon shows the median peptide correlation between MS abundance and Olink NPX at each covered residue. The surface uses the same hues with slightly higher saturation at 13% opacity. Unmapped regions appear gray. Hover over the ribbon to read a residue's value or use **Download PNG** to save the current view.
 
 All proteins tab:
 
