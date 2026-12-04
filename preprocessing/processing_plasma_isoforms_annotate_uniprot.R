@@ -1,4 +1,4 @@
-# Run from the repository root. An optional first argument gives the path to prosite.doc.
+setwd("/Users/lab/Documents/githubspot/plasma_proteoforms/")
 #Downgrade dbplyr
 #devtools::install_version("dbplyr", version = "2.3.4")
 library(biomaRt)
@@ -15,11 +15,10 @@ library(stringr)
 
 
 
-plasma_data <- readRDS("PeptAffinity/data/plasma_data_FASTA_isoforms.RDS")
-isoforms <- unique(unlist(strsplit(unique(plasma_data$UniProt.MS), ";", fixed = TRUE), use.names = FALSE))
-dir.create("output", showWarnings = FALSE)
+plasma_data <- readRDS("~/Documents/GitHub/PeptOlink/PeptOlink/data/plasma_data_FASTA_isoforms.RDS")
+isoforms <- unique(unlist(strsplit(plasma_data$UniProt.MS, ";")))
 mart <- useEnsembl(dataset = "hsapiens_gene_ensembl", biomart='ensembl')  
-if (interactive()) View(listAttributes(mart))
+View(listAttributes(mart))
 # domains <- getBM(attributes = c(#"hgnc_symbol",#"pdb",
 #                                 "uniprotswissprot",
 #                                 #"interpro_short_description"
@@ -76,7 +75,7 @@ colnames(domains) <- c("uniprot",
   "end")
 
 
-saveRDS(domains[domains$uniprot %in% isoforms, , drop = FALSE], "output/interpro_domains.RDS")
+saveRDS(domains, "output/interpro_domains.RDS")
 
 
 prosite <- getBM(attributes = c(#"hgnc_symbol",#"pdb",
@@ -121,8 +120,7 @@ colnames(prosite) <- c("uniprot",
                        "end")
 
 #replace description using prosite info
-args <- commandArgs(trailingOnly = TRUE)
-doc_lines <- readLines(if (length(args)) args[[1L]] else "~/Downloads/prosite.doc")
+doc_lines <- readLines("~/Downloads/prosite.doc")
 
 ps_entries <- list()
 current_ps <- NULL
@@ -176,7 +174,7 @@ prosite$description <- sapply(
 )
 
 
-saveRDS(prosite[prosite$uniprot %in% isoforms, , drop = FALSE], "output/prosite_motifs.RDS")
+saveRDS(prosite, "output/prosite_motifs.RDS")
 
 
 
