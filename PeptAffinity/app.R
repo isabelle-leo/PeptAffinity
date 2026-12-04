@@ -40,6 +40,9 @@ plasma_data <- readRDS("data/plasma_data_FASTA_isoforms.RDS")
 plasma_dt <- as.data.table(plasma_data)
 setkey(plasma_dt, Gene.Name)
 
+# Load each bundled annotation source on its first use in this R worker.
+delayedAssign("interpro_domains", readRDS("data/interpro_domains.RDS"))
+delayedAssign("prosite_motifs", readRDS("data/prosite_motifs.RDS"))
 
 color_breaks <- seq(-1, 1, length.out = 100)
 # correlation_palette_function <- function(x) {
@@ -396,34 +399,38 @@ rank_pdb_entries <- function(candidates, sequence, accession) {
   }}
   fragment Molecule on CoreChemComp{rcsb_id chem_comp{name type} rcsb_chem_comp_synonyms{name type} drugbank{drugbank_info{name}}}"
   batches <- unname(split(ids, (seq_along(ids) - 1L) %/% 100L))
-  requests <- lapply(batches, function(batch) {
+  metadata_json <- function(response) {
+    if (is.null(response)) return(list())
+    tryCatch({
+      httr2::resp_check_status(response)
+      httr2::resp_check_content_type(response, valid_types = "application/json", valid_suffix = "json")
+      # Decode once without storing a second reference to the parsed catalog on the response.
+      jsonlite::fromJSON(httr2::resp_body_string(response, encoding = "UTF-8"), simplifyVector = FALSE)
+    }, error = function(e) list())
+  }
+  select_chains <- function(batch, coverage, preferred) {
+    chains <- lapply(batch, function(id) pdb_best_chain(candidates[[id]], coverage[[tolower(id)]], isoform, preferred))
+    Filter(Negate(is.null), setNames(chains, batch))
+  }
+  fetch_batch <- function(batch) {
     body <- list(query = query, variables = list(ids = as.list(batch)))
-    lookup <- promises::then(structure_request("https://data.rcsb.org/graphql", json = body), function(resp) {
-      httr2::resp_check_status(resp)
-      httr2::resp_body_json(resp, simplifyVector = FALSE)$data$entries
+    lookup <- structure_request("https://data.rcsb.org/graphql", json = body)
+    coverage <- structure_request("https://www.ebi.ac.uk/pdbe/api/pdb/entry/polymer_coverage/",
+                                  text_body = paste(tolower(batch), collapse = ","))
+    responses <- promises::promise_all(entries = promises::catch(lookup, function(e) NULL),
+      coverage = promises::catch(coverage, function(e) NULL), preferred = preferred)
+    # Keep pending responses as bytes. Decode each pair when ready and retain only the ranking and filter data.
+    promises::then(responses, function(data) {
+      models <- select_chains(batch, metadata_json(data$coverage), data$preferred)
+      summarize_batch(models, metadata_json(data$entries)$data$entries)
     })
-    # PDBe returns observed ranges for every chain in one metadata request per batch.
-    coverage <- promises::then(structure_request("https://www.ebi.ac.uk/pdbe/api/pdb/entry/polymer_coverage/",
-      text_body = paste(tolower(batch), collapse = ",")), function(resp) {
-      httr2::resp_check_status(resp)
-      httr2::resp_body_json(resp, simplifyVector = FALSE)
-    })
-    select_chains <- function(data) {
-      chains <- lapply(batch, function(id) pdb_best_chain(candidates[[id]], data$coverage[[tolower(id)]], isoform, data$preferred))
-      Filter(Negate(is.null), setNames(chains, batch))
-    }
-    promises::promise_all(entries = promises::catch(lookup, function(e) list()),
-      models = promises::then(promises::promise_all(coverage = promises::catch(coverage, function(e) list()),
-                                                    preferred = preferred), select_chains))
-  })
-  promises::then(promises::promise_all(.list = requests), function(results) {
-    models <- do.call(c, lapply(results, "[[", "models"))
-    if (!length(models)) return(list())
+  }
+  summarize_batch <- function(models, entries) {
     ids <- names(models)
     choices <- new.env(parent = emptyenv())
     resolution <- setNames(rep(Inf, length(ids)), ids)
     released <- setNames(rep(NA_real_, length(ids)), ids)
-    for (batch in results) for (entry in batch$entries) {
+    for (entry in entries) {
       id <- entry$rcsb_id
       if (is.null(id) || !id %in% ids) next
       values <- unlist(entry$rcsb_entry_info$resolution_combined, use.names = FALSE)
@@ -449,14 +456,30 @@ rank_pdb_entries <- function(candidates, sequence, accession) {
                       unlist(lapply(entry$branched_entities, "[[", "chem_comp_monomers"), recursive = FALSE))
       sugars <- Filter(function(comp) grepl("saccharide", comp$chem_comp$type %||% "", ignore.case = TRUE), components)
       models[[id]]$sugars <- unique(vapply(sugars, "[[", character(1), "rcsb_id"))
-      if (length(ids) > 1L) models[[id]]$molecules <- pdb_molecule_keys(entry, models[[id]]$entity, choices, components, hidden)
+      if (length(candidates) > 1L) models[[id]]$molecules <- pdb_molecule_keys(entry, models[[id]]$entity, choices, components, hidden)
     }
+    list(models = models, resolution = resolution, released = released, choices = rbindlist(as.list(choices)))
+  }
+
+  requests <- lapply(batches, fetch_batch)
+  promises::then(promises::promise_all(.list = requests), function(results) {
+    models <- do.call(c, lapply(results, "[[", "models"))
+    if (!length(models)) return(list())
+    if (length(models) == 1L) {
+      models[[1L]]$molecules <- NULL
+      return(models)
+    }
+    ids <- names(models)
+    resolution <- unlist(lapply(results, "[[", "resolution"), use.names = FALSE)
+    released <- unlist(lapply(results, "[[", "released"), use.names = FALSE)
     observed <- vapply(models, "[[", logical(1), "observed")
     coverage <- vapply(models, "[[", integer(1), "coverage")
     preferred <- vapply(models, "[[", logical(1), "preferred")
     ranked <- models[order(!preferred, !observed, -coverage, resolution, -released, ids, na.last = TRUE, method = "radix")]
-    options <- rbindlist(as.list(choices))
+    options <- rbindlist(lapply(results, "[[", "choices"))
     if (nrow(options)) {
+      # Keep the first label for a molecule even when later batches finish sooner.
+      options <- unique(options, by = "value")
       options <- options[order(match(group, pdb_molecule_groups), tolower(label), value)]
       attr(ranked, "molecules") <- as.data.frame(options)
     }
@@ -1135,6 +1158,13 @@ sequence_crosshair <- function(plot) {
   do.call(plotly::layout, c(list(p = plot, hovermode = "closest"), setNames(rep(list(style), length(axes)), axes)))
 }
 
+build_sequence_widget <- function(widget) {
+  widget <- plotly::plotly_build(widget)
+  # The finished traces contain the colors, per-residue hover and export data.
+  widget$x$attrs <- NULL
+  widget
+}
+
 combined_interpro_density_plot <- function(ioi, interpro_file, interpro_ioi_sele = NULL,
                                            working_dt, fasta_file = NULL, 
                                            abundance_file = NULL, abundance_column = "quant",
@@ -1574,6 +1604,8 @@ track_input <- function(id,
 # /_/    \_\_|    |_|          
 
 
+picker_placeholder <- span(class = "picker-placeholder", `aria-hidden` = "true")
+
 ui <- fluidPage(
   theme = my_theme,
   useShinyjs(),
@@ -1605,11 +1637,12 @@ ui <- fluidPage(
       .structure-actions .shiny-input-container-inline {margin-right:0 !important}
       #structure-details[hidden], #structure-details[aria-busy='true'] #structure_detail_ui,
       #structure-details:not([aria-busy='true']) .structure-detail-placeholder {display:none}
-      .structure-detail-placeholder > span {display:grid; align-content:start; gap:.5rem; width:19ch; max-width:100%}
-      .structure-detail-placeholder > span::before {content:''; width:8ch; height:1.5em; background:linear-gradient(#eeeef3,#eeeef3) left center / 100% .65em no-repeat}
-      .structure-detail-placeholder > span::after {content:''; height:var(--structure-field-height); border-radius:.375rem; background:#f3f3f6}
-      #structure-details {--structure-field-height:2.375rem}
-      #structure-details .selectize-input {min-height:var(--structure-field-height)}
+      #structure-details, #sequence-annotations {--picker-field-height:2.375rem}
+      .picker-placeholder {display:grid; align-content:start; gap:.5rem; max-width:100%}
+      .picker-placeholder::before {content:''; width:8ch; height:1.5em; background:linear-gradient(#eeeef3,#eeeef3) left center / 100% .65em no-repeat}
+      .picker-placeholder::after {content:''; height:var(--picker-field-height); border-radius:.375rem; background:#f3f3f6}
+      .structure-detail-placeholder > span {width:19ch}
+      #structure-details .selectize-input {min-height:var(--picker-field-height)}
       #structure-details[data-source='hpa'] .structure-detail-placeholder > span + span {display:none}
       #structure-details[data-source='experimental']:is([aria-busy='true'], :has(.pdb-molecule-field)) {width:min(100%, 30rem)}
       .structure-detail-fields:has(.pdb-molecule-field), :where(#structure-details[data-source='experimental']) .structure-detail-placeholder {
@@ -2122,17 +2155,12 @@ ui <- fluidPage(
       #sequence-annotations {position:relative; width:min(100%, 26rem); min-width:0}
       #sequence-annotations[aria-busy='true'] #sequence_picker_ui {position:absolute; inset:0; visibility:hidden; pointer-events:none}
       #sequence-annotations:not([aria-busy='true']) .sequence-placeholders {display:none}
-      .sequence-placeholder-box {display:block; height:2.375rem; background:#f1f2f7; border:1px solid #e5e7ef; border-radius:.55rem}
       .sequence-placeholders small, .sequence-source-note {display:block; margin-top:.2rem}
       .sequence-placeholders small, .picker-no-options {color:#626679}
       .picker-no-options {padding:.4rem .75rem}
       .picker-no-options:empty {display:none}
-      @media (prefers-reduced-motion:no-preference) {
-        .sequence-placeholder-box {animation:sequence-placeholder-pulse 1.6s ease-in-out infinite}
-        @keyframes sequence-placeholder-pulse {50% {opacity:.55}}
-      }
       .sequence-feature-field {width:min(100%, 26rem); min-width:0}
-      .sequence-feature-field .selectize-input {min-height:2.375rem; max-height:min(9rem, 27vh); overflow-y:auto; overscroll-behavior:contain; align-content:start}
+      .sequence-feature-field .selectize-input {min-height:var(--picker-field-height); max-height:min(9rem, 27vh); overflow-y:auto; overscroll-behavior:contain; align-content:start}
       .sequence-feature-field .selectize-control .item {overflow:hidden; text-overflow:ellipsis}
       
       .domain-toggle .btn {
@@ -2542,7 +2570,7 @@ column(12, class = "col-lg-9 col-md-8",
                                    `data-toggle` = "tooltip")),
                               div(id = "sequence-annotations", `aria-busy` = "true",
                                 div(class = "sequence-placeholders",
-                                  span(class = "picker-heading", "Features"), span(class = "sequence-placeholder-box", `aria-hidden` = "true"),
+                                  picker_placeholder,
                                   tags$small(id = "sequence-loading-note", role = "status", "Loading UniProt annotations…")),
                                 uiOutput("sequence_picker_ui"))
                           ),
@@ -2601,7 +2629,7 @@ column(12, class = "col-lg-9 col-md-8",
                                    tags$button(id = "structure_snapshot", type = "button", disabled = NA,
                                                class = "btn btn-default btn-sm", icon("camera"), "Download PNG"))),
                                div(id = "structure-details", hidden = NA,
-                                 div(class = "structure-detail-placeholder", `aria-hidden` = "true", span(), span()),
+                                 div(class = "structure-detail-placeholder", picker_placeholder, picker_placeholder),
                                  uiOutput("structure_detail_ui"))),
                                tags$figure(class = "structure-figure",
                                div(class = "structure-viewport",
@@ -3120,7 +3148,8 @@ server <- function(input, output, session) {
       structure_catalog[[id]] <- catalog
     }
     promises::then(catalog$ranked, function(models) {
-      if (session$isClosed() || !identical(isolate(input$selected_isoforms), id)) return()
+      if (session$isClosed() || !identical(isolate(input$selected_isoforms), id) ||
+          !identical(structure_catalog[[id]]$ranked, catalog$ranked)) return()
       ranked_pdb(list(isoform = id, models = models))
       if (!length(models)) {
         menu$choices$experimental <- NULL
@@ -3130,6 +3159,8 @@ server <- function(input, output, session) {
         session$sendCustomMessage("structureSources", menu[c("isoform", "choices", "details")])
       }
     })
+    # Finish this observer so the session can handle another selection during the lookup.
+    invisible(NULL)
   })
   structure_entries <- reactive({
     mode <- input$structure_source
@@ -3450,6 +3481,7 @@ server <- function(input, output, session) {
     }
     promises::then(uniprot_sequence_features(id, sequence), function(value) finish(value, "ready"),
       onRejected = function(error) finish(list(note = "UniProt is unavailable. The measured peptides are shown."), "error"))
+    invisible(NULL)
   })
   selected_uniprot <- reactive({
     record <- uniprot_record()
@@ -3469,8 +3501,7 @@ server <- function(input, output, session) {
       record <- selected_uniprot()
       features <- record$features %||% data.frame(group = character(), description = character())
     } else {
-      file <- switch(source, InterPro = "data/interpro_domains.RDS", Prosite = "data/prosite_motifs.RDS")
-      rows <- readRDS(req(file))
+      rows <- req(switch(source, InterPro = interpro_domains, Prosite = prosite_motifs))
       features <- unique(rows[rows$uniprot %in% id & !is.na(rows$description) & nzchar(rows$description), , drop = FALSE])
     }
     sequence_feature_catalog(features, source, id)
@@ -3543,7 +3574,7 @@ server <- function(input, output, session) {
       }
     }
     
-    combined_interpro_density_plot(
+    widget <- combined_interpro_density_plot(
       ioi = input$selected_result,
       interpro_file = NULL,
       interpro_ioi_sele = input$selected_isoforms,
@@ -3573,6 +3604,8 @@ server <- function(input, output, session) {
         };
         el.on('plotly_hover', el.peptideHoverHandler);
       }")
+    widget$preRenderHook <- build_sequence_widget
+    widget
   })
   
 }
