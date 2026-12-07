@@ -130,6 +130,23 @@ correlation_long_filt <- read.csv('data/peptide_cors_overlappingProteins_filt.cs
   mutate(gene_symbol = Gene.Name.MS) |>
   dplyr::rename(correlation = Correlation)
 
+# A worker loads each reference on first use and keeps the rows for the study.
+delayedAssign("study_annotation_accessions",
+  union(c(plasma_dt$UniProt.MS, plasma_dt$UniProt.Olink),
+        c(correlation_long_filt$UniProt.MS, correlation_long_filt$UniProt.Olink)) |>
+    strsplit(";", fixed = TRUE) |>
+    unlist(use.names = FALSE) |>
+    trimws() |>
+    setdiff(c("", NA_character_))
+)
+
+read_study_annotations <- function(path) {
+  annotations <- readRDS(path)
+  annotations[annotations$uniprot %in% study_annotation_accessions, , drop = FALSE]
+}
+delayedAssign("interpro_domains", read_study_annotations("data/interpro_domains.RDS"))
+delayedAssign("prosite_motifs", read_study_annotations("data/prosite_motifs.RDS"))
+
 #  ______ _    _ _   _  _____ _______ _____ ____  _   _  _____ 
 # |  ____| |  | | \ | |/ ____|__   __|_   _/ __ \| \ | |/ ____|
 # | |__  | |  | |  \| | |       | |    | || |  | |  \| | (___  
@@ -3469,8 +3486,7 @@ server <- function(input, output, session) {
       record <- selected_uniprot()
       features <- record$features %||% data.frame(group = character(), description = character())
     } else {
-      file <- switch(source, InterPro = "data/interpro_domains.RDS", Prosite = "data/prosite_motifs.RDS")
-      rows <- readRDS(req(file))
+      rows <- req(switch(source, InterPro = interpro_domains, Prosite = prosite_motifs))
       features <- unique(rows[rows$uniprot %in% id & !is.na(rows$description) & nzchar(rows$description), , drop = FALSE])
     }
     sequence_feature_catalog(features, source, id)
